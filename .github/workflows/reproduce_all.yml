@@ -3,15 +3,31 @@ name: DualLane-PQ Artifact Reproduction
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: "Jobs to run (select native-crypto-only for ~3 min Orthus Zen 4 rerun)"
+        type: choice
+        default: "native-crypto-only"
+        options:
+          - native-crypto-only
+          - all
       aerie_runs:
         description: "Repetitions per (batch, threads, salt_mode) for a16z/aerie"
         required: false
         default: "15"
-  push:
-    branches: [main]
 
 jobs:
+  native-crypto-benchmarks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: chmod +x run_native_crypto.sh && ./run_native_crypto.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-crypto-benchmarks
+          path: bench_results/
+
   analytical-and-des:
+    if: ${{ inputs.mode == 'all' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,17 +41,8 @@ jobs:
           name: analytical-des-results
           path: duallane_outputs/
 
-  native-crypto-benchmarks:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: chmod +x run_native_crypto.sh && ./run_native_crypto.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: native-crypto-benchmarks
-          path: bench_results/
-
   kernel-tc-netem-wan:
+    if: ${{ inputs.mode == 'all' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -59,6 +66,7 @@ jobs:
           path: wan_results/
 
   aerie-statistical-bench:
+    if: ${{ inputs.mode == 'all' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -79,7 +87,7 @@ jobs:
             --locked -p aerie-bench --features falcon-bench --bench falcon --no-run
       - name: Run Statistical Multi-Iteration Sweep
         run: |
-          RUNS="${{ github.event.inputs.aerie_runs || '15' }}"
+          RUNS="${{ inputs.aerie_runs || '15' }}"
           python3 bench_aerie_stats.py --repo aerie --runs "$RUNS" --out-dir aerie_results
       - uses: actions/upload-artifact@v4
         with:
