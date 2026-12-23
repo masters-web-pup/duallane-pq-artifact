@@ -21,7 +21,7 @@ echo "=== 1. HARDWARE, OS & COMPILER PROVENANCE ==="
 head -n 22 "$OUT_DIR/hardware_info.txt"
 
 $SUDO apt-get update -qq >/dev/null
-$SUDO apt-get install -y -qq build-essential cmake ninja-build git pkg-config >/dev/null
+$SUDO apt-get install -y -qq build-essential clang cmake ninja-build git pkg-config libssl-dev >/dev/null
 
 cd "$WORK_DIR"
 
@@ -211,28 +211,51 @@ EOF
 gcc -O3 -march=native bench_oqs_awcv.c -Iliboqs/build/include liboqs/build/lib/liboqs.a -lm -o bench_oqs_awcv
 ./bench_oqs_awcv | tee "$OUT_DIR/liboqs_avx_awcv.csv"
 
-echo "=== 4. ICE LAKE+ AVX-512 ORTHUS (lazer-crypto/labrador) FEATURE CHECK ==="
-if grep -q avx512vbmi /proc/cpuinfo && grep -q avx512vnni /proc/cpuinfo && grep -q vaes /proc/cpuinfo; then
-  echo "Ice Lake+ AVX-512 (vbmi+vnni+vaes) detected! Building Orthus..."
-  $SUDO apt-get install -y -qq clang >/dev/null
+echo "=== 4. ICE LAKE+ / ZEN 4 AVX-512 ORTHUS (lazer-crypto/labrador) ==="
+ORTHUS_LOG="$OUT_DIR/orthus_avx512_sweep.log"
+: > "$ORTHUS_LOG"
+
+if grep -q "avx512vbmi" /proc/cpuinfo && grep -qE "avx512_?vnni" /proc/cpuinfo && grep -q "vaes" /proc/cpuinfo; then
+  echo "AVX-512 VBMI + VNNI + VAES detected! Building lazer-crypto/labrador..." | tee -a "$ORTHUS_LOG"
   if [ ! -d labrador ]; then
     git clone --depth 1 https://github.com/lazer-crypto/labrador.git
   fi
   echo "labrador_rev=$(git -C labrador rev-parse HEAD)" >> "$OUT_DIR/hardware_info.txt"
+
   pushd labrador >/dev/null
-  (cd Falcon-impl-20211101 && make clean >/dev/null 2>&1 || true && make falcon_static.a >/dev/null)
-  cp aggsig.c aggsig.c.bak
-  : > "$OUT_DIR/orthus_avx512_sweep.log"
-  for S in 64 128 256 512 1024; do
-    echo ">>> ORTHUS SIGS=$S <<<" | tee -a "$OUT_DIR/orthus_avx512_sweep.log"
-    cp aggsig.c.bak aggsig.c
-    sed -i -E "s/(#define[[:space:]]+SIGS[[:space:]]+|SIGS[[:space:]]*=[[:space:]]*)[0-9]+/\1$S/" aggsig.c
-    make clean >/dev/null 2>&1 || true
-    make aggsig TIMING=1 >/dev/null
-    ./aggsig | tee -a "$OUT_DIR/orthus_avx512_sweep.log"
-  done
+  echo "--- REPO STRUCTURE ---" | tee -a "$ORTHUS_LOG"
+  ls -la | tee -a "$ORTHUS_LOG"
+  grep -nE "SIGS|aggsig|orthus" Makefile aggsig.c 2>/dev/null | head -n 30 | tee -a "$ORTHUS_LOG" || true
+
+  if [ -d Falcon-impl-20211101 ]; then
+    (cd Falcon-impl-20211101 && make clean >/dev/null 2>&1 || true && make falcon_static.a 2>&1) | tail -n 15 | tee -a "$ORTHUS_LOG" || true
+  fi
+
+  echo ">>> ORTHUS DEFAULT aggsig BUILD & RUN <<<" | tee -a "$ORTHUS_LOG"
+  (make clean >/dev/null 2>&1 || true; make aggsig TIMING=1 2>&1) | tail -n 20 | tee -a "$ORTHUS_LOG" || true
+  if [ -x ./aggsig ]; then
+    /usr/bin/time -v ./aggsig 2>&1 | tee -a "$ORTHUS_LOG" || true
+  fi
+
+  if [ -f aggsig.c ] && grep -qE "(#define[[:space:]]+SIGS[[:space:]]+|SIGS[[:space:]]*=[[:space:]]*)[0-9]+" aggsig.c; then
+    cp aggsig.c aggsig.c.bak
+    for S in 64 128 256 512 1024; do
+      echo ">>> ORTHUS AVX-512 SIGS=$S <<<" | tee -a "$ORTHUS_LOG"
+      cp aggsig.c.bak aggsig.c
+      sed -i -E "s/(#define[[:space:]]+SIGS[[:space:]]+|SIGS[[:space:]]*=[[:space:]]*)[0-9]+/\1$S/" aggsig.c
+      make clean >/dev/null 2>&1 || true
+      if make aggsig TIMING=1 >> "$ORTHUS_LOG" 2>&1; then
+        for RUN in 1 2 3; do
+          echo "--- SIGS=$S RUN=$RUN ---" | tee -a "$ORTHUS_LOG"
+          ./aggsig 2>&1 | tee -a "$ORTHUS_LOG" || true
+        done
+      else
+        echo "Build failed for SIGS=$S" | tee -a "$ORTHUS_LOG"
+      fi
+    done
+    mv aggsig.c.bak aggsig.c
+  fi
   popd >/dev/null
 else
-  echo "Host lacks avx512vbmi+avx512vnni+vaes; Orthus reference C build skipped cleanly." \
-    | tee "$OUT_DIR/orthus_avx512_sweep.log"
+  echo "Host lacks avx512vbmi + avx512_vnni + vaes; Orthus C build skipped cleanly." | tee -a "$ORTHUS_LOG"
 fi
