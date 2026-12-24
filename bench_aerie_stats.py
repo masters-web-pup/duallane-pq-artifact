@@ -1,12 +1,6 @@
 #!/usr/bin/env python3
-"""
-Header-Name-Safe Multi-Run Statistical Benchmark Driver for `a16z/aerie`.
+"""Repeated benchmark driver for a16z/aerie (Falcon-512, batches 8-1024)."""
 
-- Captures exact git revision, akita rev, rustc version, SIMD/Keccak backends.
-- Parses TSV columns by header name (immune to upstream column reorderings).
-- Covers batches 8, 64, 128, 256, 512, 1024 (1T & 2T) + 1024 common-salt (1T & 2T).
-- Exports raw per-iteration rows AND summary statistics (mean, SD, p50, p95, p99).
-"""
 import argparse
 import csv
 import os
@@ -14,7 +8,7 @@ import subprocess
 import numpy as np
 
 
-def run_aerie_case(repo_dir, batch, threads, mode, runs, raw_rows):
+def run_case(repo_dir, batch, threads, mode, runs, raw_rows):
     env = os.environ.copy()
     env["RAYON_NUM_THREADS"] = str(threads)
     env["RUSTFLAGS"] = "-C target-cpu=native"
@@ -34,8 +28,8 @@ def run_aerie_case(repo_dir, batch, threads, mode, runs, raw_rows):
         header = None
         for line in out.splitlines():
             if line.startswith("# ") and "\t" in line:
-                parts = line[2:].split("\t", 1)
-                meta[parts[0]] = parts[1].strip()
+                k, v = line[2:].split("\t", 1)
+                meta[k] = v.strip()
             elif line.startswith("# byte_breakdown"):
                 for tok in line.split():
                     if tok.startswith("salts_bytes="):
@@ -72,7 +66,7 @@ def run_aerie_case(repo_dir, batch, threads, mode, runs, raw_rows):
                 })
 
     if not proves:
-        raise RuntimeError(f"No data row parsed for batch={batch}, threads={threads}, mode={mode}")
+        raise RuntimeError(f"failed to parse output for batch={batch} threads={threads} mode={mode}")
 
     upper = 63283 if mode == "common-salt" else (63283 + 40 * batch)
     return {
@@ -115,7 +109,7 @@ def main():
     ]
     raw_rows, summary_rows = [], []
     for batch, threads, mode in cases:
-        s = run_aerie_case(args.repo, batch, threads, mode, args.runs, raw_rows)
+        s = run_case(args.repo, batch, threads, mode, args.runs, raw_rows)
         summary_rows.append(s)
         print(s, flush=True)
 
@@ -130,7 +124,7 @@ def main():
         w = csv.DictWriter(f, fieldnames=summary_rows[0].keys())
         w.writeheader()
         w.writerows(summary_rows)
-    print(f"Saved {raw_path} and {sum_path}")
+    print(f"wrote {raw_path} and {sum_path}")
 
 
 if __name__ == "__main__":
