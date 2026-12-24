@@ -1,15 +1,6 @@
 #!/usr/bin/env python3
-"""
-DualLane-PQ Real Fragmented UDP Socket WAN Validator (GitHub Actions + Colab).
+"""3-hop, D=8 fragmented UDP (1,160 B MTU) dissemination test over Linux tc netem."""
 
-- On Linux hosts with CAP_NET_ADMIN (GitHub Actions ubuntu-latest): applies
-  real kernel `tc qdisc netem` with limit=50000 (avoids default 1000-pkt
-  tail drops at D=8 fanout), normal delay/jitter, random loss, real D-copy
-  egress fanout via a draining sink socket, END_SEQ sentinels, and real
-  missing-sequence SACK retransmission rounds.
-- On restricted containers (Google Colab): automatically reports
-  CONTAINER_FALLBACK and runs paced loopback UDP socket trials.
-"""
 import argparse
 import math
 import os
@@ -21,7 +12,7 @@ import time
 import numpy as np
 
 MTU = 1160
-HDR_FMT = "!III"          # (round_id, hop_id, seq)
+HDR_FMT = "!III"  # round_id, hop_id, seq
 HDR_SZ = struct.calcsize(HDR_FMT)
 END_SEQ = 0xFFFFFFFF
 W_QUIC = 32
@@ -29,8 +20,11 @@ W_QUIC = 32
 
 def configure_netem(iface, rate_mbit, delay_ms, jitter_ms, loss_pct):
     prefix = [] if os.geteuid() == 0 else ["sudo"]
-    subprocess.run(prefix + ["tc", "qdisc", "del", "dev", iface, "root"],
-                   stderr=subprocess.DEVNULL, check=False)
+    subprocess.run(
+        prefix + ["tc", "qdisc", "del", "dev", iface, "root"],
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
     cmd = prefix + [
         "tc", "qdisc", "add", "dev", iface, "root", "netem",
         "limit", "50000",
@@ -43,12 +37,16 @@ def configure_netem(iface, rate_mbit, delay_ms, jitter_ms, loss_pct):
 
 def clear_netem(iface):
     prefix = [] if os.geteuid() == 0 else ["sudo"]
-    subprocess.run(prefix + ["tc", "qdisc", "del", "dev", iface, "root"],
-                   stderr=subprocess.DEVNULL, check=False)
+    subprocess.run(
+        prefix + ["tc", "qdisc", "del", "dev", iface, "root"],
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
 
 
 class SinkServer:
-    """Drains the D-1 non-target fanout copies so tc netem shapes full D-copy egress."""
+    """Drains the D-1 non-target fanout copies so tc netem shapes full egress."""
+
     def __init__(self):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024 * 1024)
@@ -75,7 +73,7 @@ class SinkServer:
 
 
 def run_trial(payload_bytes, rate_mbit, delay_ms, loss_pct, fanout=8, hops=3,
-              rounds=30, use_netem=False, seed=20261221):
+              rounds=25, use_netem=False, seed=20261221):
     rng = np.random.default_rng(seed)
     frags = math.ceil(payload_bytes / MTU)
     p_loss = loss_pct / 100.0
@@ -97,7 +95,6 @@ def run_trial(payload_bytes, rate_mbit, delay_ms, loss_pct, fanout=8, hops=3,
                 tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 tx.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16 * 1024 * 1024)
                 tx.bind(("127.0.0.1", 0))
-                tx_port = tx.getsockname()[1]
                 tx.settimeout(0.40)
 
                 seen = set()
@@ -140,7 +137,6 @@ def run_trial(payload_bytes, rate_mbit, delay_ms, loss_pct, fanout=8, hops=3,
                                 tx.sendto(pkt, ("127.0.0.1", sink.port))
                         elif (idx + 1) % W_QUIC == 0:
                             time.sleep(0.00005)
-                    # Send 3 END_SEQ sentinels to avoid losing the round terminator
                     term = struct.pack(HDR_FMT, r, h, END_SEQ)
                     for _ in range(3):
                         tx.sendto(term, ("127.0.0.1", rx_port))
@@ -149,10 +145,9 @@ def run_trial(payload_bytes, rate_mbit, delay_ms, loss_pct, fanout=8, hops=3,
                     if not missing or not use_netem:
                         pending = missing
                         break
-                    # Wait one emulated RTT when real retransmission is needed
                     retx_rounds += 1
                     pending = missing
-                    time.sleep((delay_ms / 1000.0) if use_netem else 0.0)
+                    time.sleep(delay_ms / 1000.0)
 
                 socket_ms = (time.perf_counter() - t0) * 1000.0
                 stop_rx.set()
@@ -181,7 +176,6 @@ def run_trial(payload_bytes, rate_mbit, delay_ms, loss_pct, fanout=8, hops=3,
 
             latencies_ms.append(hop_total_ms)
             if use_netem:
-                # Let netem pipe drain completely between isolated rounds
                 time.sleep(0.15)
     finally:
         if sink is not None:
@@ -214,9 +208,9 @@ def main():
     except Exception:
         mode = "CONTAINER_FALLBACK_PACED_UDP"
 
-    print(f"# mode={mode} iface={args.iface} rate_mbps={args.rate} delay_ms={args.delay} "
-          f"jitter_ms={args.jitter} loss_pct={args.loss} rounds={args.rounds}")
-    print("scheme,rate_mbps,loss_pct,frags,mean_ms,sd_ms,p50_ms,p95_ms,p99_ms,rx_pct,mode")
+    header = "scheme,rate_mbps,loss_pct,frags,mean_ms,sd_ms,p50_ms,p95_ms,p99_ms,rx_pct,mode"
+    print(f"# mode={mode} iface={args.iface} rate={args.rate}M delay={args.delay}ms loss={args.loss}% rounds={args.rounds}")
+    print(header)
 
     cases = [
         ("BLS12-381_N100", 8192 + 109),
@@ -231,8 +225,10 @@ def main():
                 sz, args.rate, args.delay, args.loss,
                 fanout=8, hops=3, rounds=args.rounds, use_netem=use_netem,
             )
-            line = (f"{name},{args.rate},{args.loss},{math.ceil(sz / MTU)},"
-                    f"{mean:.1f},{sd:.1f},{p50:.1f},{p95:.1f},{p99:.1f},{rx_pct:.2f},{mode}")
+            line = (
+                f"{name},{args.rate},{args.loss},{math.ceil(sz / MTU)},"
+                f"{mean:.1f},{sd:.1f},{p50:.1f},{p95:.1f},{p99:.1f},{rx_pct:.2f},{mode}"
+            )
             print(line, flush=True)
             lines.append(line)
     finally:
@@ -242,8 +238,7 @@ def main():
     if args.out:
         os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
         with open(args.out, "w") as f:
-            f.write("scheme,rate_mbps,loss_pct,frags,mean_ms,sd_ms,p50_ms,p95_ms,p99_ms,rx_pct,mode\n")
-            f.write("\n".join(lines) + "\n")
+            f.write(header + "\n" + "\n".join(lines) + "\n")
 
 
 if __name__ == "__main__":
