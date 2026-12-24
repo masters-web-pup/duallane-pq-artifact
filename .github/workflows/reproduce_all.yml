@@ -4,19 +4,36 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Jobs to run (select native-crypto-only for ~3 min Orthus Zen 4 rerun)"
+        description: "Which jobs to run"
         type: choice
-        default: "native-crypto-only"
+        default: "analytical-only"
         options:
+          - analytical-only
           - native-crypto-only
           - all
       aerie_runs:
-        description: "Repetitions per (batch, threads, salt_mode) for a16z/aerie"
+        description: "Runs per (batch, threads, mode) for a16z/aerie"
         required: false
         default: "15"
 
 jobs:
+  analytical-and-des:
+    if: ${{ inputs.mode == 'analytical-only' || inputs.mode == 'all' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt
+      - run: python3 duallane_pq_suite.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: analytical-des-results
+          path: duallane_outputs/
+
   native-crypto-benchmarks:
+    if: ${{ inputs.mode == 'native-crypto-only' || inputs.mode == 'all' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,21 +42,6 @@ jobs:
         with:
           name: native-crypto-benchmarks
           path: bench_results/
-
-  analytical-and-des:
-    if: ${{ inputs.mode == 'all' }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - run: pip install numpy scipy
-      - run: python3 duallane_pq_suite.py
-      - uses: actions/upload-artifact@v4
-        with:
-          name: analytical-des-results
-          path: duallane_outputs/
 
   kernel-tc-netem-wan:
     if: ${{ inputs.mode == 'all' }}
@@ -51,8 +53,7 @@ jobs:
           python-version: "3.11"
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq iproute2
       - run: pip install numpy
-      - name: Run Real Linux Kernel tc netem Gossip & BFT Trials
-        run: |
+      - run: |
           mkdir -p wan_results
           python3 kernel_wan_bft_emulator.py --iface lo --rate 250 --loss 0.05 --rounds 25 --out wan_results/gossip_250m_005.csv
           python3 kernel_wan_bft_emulator.py --iface lo --rate 1000 --loss 0.05 --rounds 25 --out wan_results/gossip_1g_005.csv
@@ -75,18 +76,13 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install numpy
-      - name: Capture Runner Hardware Info
-        run: |
+      - run: |
           mkdir -p aerie_results
           lscpu > aerie_results/hardware_info.txt
           uname -a >> aerie_results/hardware_info.txt
-      - name: Clone & Pre-Compile a16z/aerie
-        run: |
           git clone --depth 1 https://github.com/a16z/aerie.git
           RUSTFLAGS="-C target-cpu=native" cargo bench --manifest-path aerie/Cargo.toml \
             --locked -p aerie-bench --features falcon-bench --bench falcon --no-run
-      - name: Run Statistical Multi-Iteration Sweep
-        run: |
           RUNS="${{ inputs.aerie_runs || '15' }}"
           python3 bench_aerie_stats.py --repo aerie --runs "$RUNS" --out-dir aerie_results
       - uses: actions/upload-artifact@v4
