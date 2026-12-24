@@ -1,34 +1,20 @@
 #!/usr/bin/env python3
-"""
-Multi-Node Real-Socket BFT View-Loop Prototype over Linux Kernel `tc netem`.
+"""Single-hop socket BFT view-cycle and leader-ingress / NewView byte audit."""
 
-Executes real UDP state transitions across N virtual validator sockets:
-  - Leader mode (BLS12-381, ML-DSA-44, Aerie-16T):
-      Leader Propose (S_hdr + S_QC) -> q_N direct votes (with measured ingress bytes)
-      -> Leader compute (prove/agg) -> QC broadcast -> Commit
-  - DQS-Falcon-S mode:
-      Leader Header -> Weak-vote wave (q_N * 704 B) -> Strong-approval wave (q_N * 704 B)
-      -> Commit (concurrent Bracha amplification when approvals > f)
-  - NewView audit: logs exact digest-only (64 B) vs. full approval-set byte counts.
-
-Uses real Linux kernel `tc netem` on GitHub Actions ubuntu-latest (auto-falls back on Colab).
-"""
 import argparse
 import math
 import os
 import socket
 import struct
 import subprocess
-import threading
 import time
 import numpy as np
 
 MTU = 1160
-HDR_FMT = "!BBII"     # (phase, view_id_low, sender_id, seq)
+HDR_FMT = "!BBII"  # phase, view_id, sender_id, seq
 HDR_SZ = struct.calcsize(HDR_FMT)
 END_SEQ = 0xFFFFFFFF
 
-# Unified Xeon 2.00 GHz AVX-512 verification latencies (ms)
 T_ML_1 = 0.027327
 T_FAL_1 = 0.052740
 T_BLS_VER = 1.508
@@ -41,20 +27,31 @@ def amdahl(t_base, c_base, c, alpha):
 
 def configure_netem(iface, rate_mbit, delay_ms, jitter_ms, loss_pct):
     prefix = [] if os.geteuid() == 0 else ["sudo"]
-    subprocess.run(prefix + ["tc", "qdisc", "del", "dev", iface, "root"],
-                   stderr=subprocess.DEVNULL, check=False)
-    subprocess.run(prefix + [
-        "tc", "qdisc", "add", "dev", iface, "root", "netem",
-        "limit", "50000", "rate", f"{rate_mbit}mbit",
-        "delay", f"{delay_ms}ms", f"{jitter_ms}ms", "distribution", "normal",
-        "loss", f"{loss_pct}%",
-    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(
+        prefix + ["tc", "qdisc", "del", "dev", iface, "root"],
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    subprocess.run(
+        prefix + [
+            "tc", "qdisc", "add", "dev", iface, "root", "netem",
+            "limit", "50000", "rate", f"{rate_mbit}mbit",
+            "delay", f"{delay_ms}ms", f"{jitter_ms}ms", "distribution", "normal",
+            "loss", f"{loss_pct}%",
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
 
 
 def clear_netem(iface):
     prefix = [] if os.geteuid() == 0 else ["sudo"]
-    subprocess.run(prefix + ["tc", "qdisc", "del", "dev", iface, "root"],
-                   stderr=subprocess.DEVNULL, check=False)
+    subprocess.run(
+        prefix + ["tc", "qdisc", "del", "dev", iface, "root"],
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
 
 
 def blast_udp(sock, dst, phase, view_id, sender_id, payload_bytes, use_netem):
@@ -112,7 +109,6 @@ def run_bft_views(scheme, n, rate_mbit, delay_ms, loss_pct, views=20, c_threads=
     else:
         raise ValueError(scheme)
 
-    # Real UDP loopback sockets for leader and quorum collector
     leader_rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     leader_rx.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024 * 1024)
     leader_rx.bind(("127.0.0.1", 0))
@@ -128,32 +124,25 @@ def run_bft_views(scheme, n, rate_mbit, delay_ms, loss_pct, views=20, c_threads=
     for v in range(views):
         t0 = time.perf_counter()
         if not is_dqs:
-            # Phase 1: q_N validator votes -> leader ingress
             ingress_bytes = q_n * vote_sz
             f_in = blast_udp(tx, ("127.0.0.1", l_port), 1, v, 0, ingress_bytes, use_netem)
             wait_drain(leader_rx, 1, v, f_in, timeout_s=0.15)
-            # Phase 2: Leader compute (agg/prove)
             time.sleep(t_comp / 1000.0)
-            # Phase 3: QC dissemination across H hops
             f_qc = blast_udp(tx, ("127.0.0.1", l_port), 2, v, 0, s_hdr + s_qc, use_netem)
             wait_drain(leader_rx, 2, v, f_qc, timeout_s=0.15)
-            # Phase 4: Validator verification
             time.sleep(t_ver / 1000.0)
             sock_ms = (time.perf_counter() - t0) * 1000.0
             if not use_netem:
-                # Account for multi-hop fanout + WAN propagation + flight loss when netem unavailable
                 ser_ms = (hops * 8e3 * 8 * (s_hdr + s_qc) + 8e3 * ingress_bytes) / (rate_mbit * 1e6)
                 prop_ms = hops * max(5.0, float(rng.normal(delay_ms, delay_ms * 0.20)))
                 f_tot = math.ceil((s_hdr + s_qc) / MTU)
                 loss_ms = 0.0
                 for _ in range(hops):
                     for st in range(0, f_tot, 32):
-                        rem = min(32, f_tot - st)
-                        if rng.binomial(rem, p_loss) > 0:
+                        if rng.binomial(min(32, f_tot - st), p_loss) > 0:
                             loss_ms += 2.0 * delay_ms
                 sock_ms += ser_ms + prop_ms + loss_ms
         else:
-            # DQS-S: Header + Wave 1 (weak votes) + Wave 2 (Bracha approvals)
             f_h = blast_udp(tx, ("127.0.0.1", l_port), 1, v, 0, s_hdr, use_netem)
             wait_drain(leader_rx, 1, v, f_h, timeout_s=0.10)
             for wave in (2, 3):
@@ -202,7 +191,10 @@ def main():
     except Exception:
         mode = "CONTAINER_FALLBACK"
 
-    header = "scheme,N,rate_mbps,loss_pct,mean_ms,sd_ms,p50_ms,p95_ms,p99_ms,leader_ingress_KiB,newview_full_KiB,newview_digest_KiB,mode"
+    header = (
+        "scheme,N,rate_mbps,loss_pct,mean_ms,sd_ms,p50_ms,p95_ms,p99_ms,"
+        "leader_ingress_KiB,newview_full_KiB,newview_digest_KiB,mode"
+    )
     print(f"# mode={mode} rate={args.rate}M delay={args.delay}ms loss={args.loss}% views={args.views}")
     print(header)
     rows = []
@@ -213,9 +205,11 @@ def main():
                     scheme, n, args.rate, args.delay, args.loss,
                     views=args.views, use_netem=use_netem,
                 )
-                line = (f"{scheme},{n},{args.rate},{args.loss},"
-                        f"{m:.1f},{sd:.1f},{p50:.1f},{p95:.1f},{p99:.1f},"
-                        f"{ing_k:.1f},{nv_full:.1f},{nv_dig:.1f},{mode}")
+                line = (
+                    f"{scheme},{n},{args.rate},{args.loss},"
+                    f"{m:.1f},{sd:.1f},{p50:.1f},{p95:.1f},{p99:.1f},"
+                    f"{ing_k:.1f},{nv_full:.1f},{nv_dig:.1f},{mode}"
+                )
                 print(line, flush=True)
                 rows.append(line)
     finally:
