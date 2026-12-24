@@ -1,18 +1,6 @@
 #!/usr/bin/env python3
-"""
-DualLane-PQ Unified Analytical Model, Packet-Level DES Consistency Suite,
-and Formal Protocol-Invariant Verifier.
+"""Analytical transport/Amdahl model, packet-level DES, and invariant checks."""
 
-Exports CSVs and JSON under ./duallane_outputs/:
-  - table4_phase_map.csv          (stacked 250M / 1G / 10G + leader-ingress ablation)
-  - table5_multicore_scaling.csv  (base-normalized Amdahl + regime-decomposed kappa_eff)
-  - table6_ops_and_bridge.csv     (AWCV Tier-1/Tier-2/PoS caps + exact Lane 2 lag bounds)
-  - table7_ablations.csv          (header size, packet loss, kappa_net, rho_bg sweeps)
-  - table8_des_validation.csv     (11 nominal regimes + 0.50% Bernoulli + GE L_b=4)
-  - table9_aerie_residuals.csv    (wire-envelope residual audit vs. 63,283 + 40*N_rec B)
-  - fig3_timeout_curves.csv       (exact P_timeout coordinates for delta_to in [0.3, 3.0] s)
-  - protocol_invariants.json      (Theorem 5 counterexample check, Bracha, view skew, NewView, blackout)
-"""
 import csv
 import json
 import math
@@ -24,9 +12,7 @@ from scipy.stats import norm
 OUT_DIR = "duallane_outputs"
 os.makedirs(OUT_DIR, exist_ok=True)
 
-# ==============================================================================
-# 1. SYSTEM PARAMETERS & UNIFIED NATIVE XEON 2.00 GHz AVX-512 MEASUREMENTS
-# ==============================================================================
+# Network and consensus parameters
 D = 8
 MTU_QUIC = 1160
 S_HDR_BASE = 8192
@@ -42,7 +28,7 @@ KAPPA_NET = 0.22
 KAPPA_COMP = 0.05
 Z_95 = norm.ppf(0.95)
 
-# Unified Intel Xeon 2.00 GHz Skylake-SP AVX-512 native measurements (ms)
+# Xeon 2.00 GHz Skylake-SP AVX-512 timings (ms)
 T_BLS_AGG_67 = 0.216
 T_BLS_VER_1 = 1.508
 T_ML_1 = 0.027327
@@ -50,23 +36,31 @@ T_FAL_1 = 0.052740
 T_FILT_FAL = 0.00265e-3
 T_FILT_ML = 1.54031e-3
 
-# Native Xeon 2.00 GHz AVX-512 a16z/aerie batch-512 measurements (ms)
+# Skylake-SP batch-512 Aerie timings (ms)
 T_AERIE_XEON_1T_PRV = 973.6
 T_AERIE_XEON_1T_VER = 16.0
 T_AERIE_XEON_2T_PRV = 1162.7
 T_AERIE_XEON_2T_VER = 25.0
 
-# Verified primary-source AVX-512 Orthus 8,192-sig baseline (Centelles et al., 2026)
-T_ORTHUS_8K_PRV_1T = 2660.0
-T_ORTHUS_8K_VER_1T = 772.0
+# Zen 4 (AMD EPYC 9V74, n=15) Aerie timings (ms)
+T_AERIE_ZEN4_512_1T = (512.3, 9.79)
+T_AERIE_ZEN4_512_2T = (314.6, 7.87)
+T_AERIE_ZEN4_1024_1T = (664.6, 11.47)
+T_AERIE_ZEN4_1024_2T = (397.7, 8.77)
 
-# Empirical Amdahl parallel fractions from primary Apple M4 Max Aerie timings
-A_PRV_AERIE = (1.0 - 0.65 / 4.3) * 16.0 / 15.0        # 0.9054
-A_VER_PCS_1K = (1.0 - 4.60 / 5.50) * 16.0 / 15.0      # 0.1745
-A_VER_PCS_32K = (1.0 - 11.6 / 54.0) * 16.0 / 15.0     # 0.8375
+# Orthus 8,192-sig baselines (primary core vs native Xeon 6973P-C full pack)
+T_ORTHUS_CORE_PRV = 2660.0
+T_ORTHUS_CORE_VER = 772.0
+T_ORTHUS_PACK_PRV = 5882.0
+T_ORTHUS_PACK_VER = 1623.0
+S_ORTHUS_PACK_BYTES = 109930  # 107.35 KiB
+
+# Empirical Amdahl parallel fractions from M4 Max 1T/16T measurements
+A_PRV_AERIE = (1.0 - 0.65 / 4.3) * 16.0 / 15.0
+A_VER_PCS_1K = (1.0 - 4.60 / 5.50) * 16.0 / 15.0
+A_VER_PCS_32K = (1.0 - 11.6 / 54.0) * 16.0 / 15.0
 A_SIG = 0.95
 
-# Native Table 9 byte measurements (a16z/aerie commit 49b6c212, Falcon-512)
 AERIE_MEASURED_BYTES = [
     (8, "per-record", 60548, 320, 2960, 57268),
     (64, "per-record", 63337, 2560, 3480, 57297),
@@ -118,7 +112,6 @@ def psi_max_geom(m, p_loss):
 
 
 def kappa_eff(mu_total, mu_comp, k_net=KAPPA_NET, k_comp=KAPPA_COMP):
-    """Regime-decomposed CV separating WAN jitter from low-variance local compute."""
     mu_net = max(0.0, mu_total - mu_comp)
     return math.sqrt((k_net * mu_net) ** 2 + (k_comp * mu_comp) ** 2) / mu_total
 
@@ -146,14 +139,14 @@ def solve_leader(n, b_net, s_qc, t_comp, t_ver, s_hdr=S_HDR_BASE,
     t_loss = t_loss_quic(f_pkts, h, p_loss)
     t_vote = T_VOTE_BASE + ((8e3 * q * vote_sig_bytes) / b_net if include_vote_ingress else 0.0)
 
-    def f_root(mu):
+    def residual(mu):
         rho = rho_bg + t_ser_hop / max(delta_slot, mu)
         if rho >= 0.999999:
             return 1e9
         return t_vote + t_comp + t_ver + h * MU_HOP + h * t_ser_hop * phi_q(rho) + t_loss - mu
 
     min_mu = t_ser_hop / (1.0 - rho_bg) + 1e-3 if t_ser_hop / delta_slot + rho_bg >= 1.0 else 1.0
-    mu = brentq(f_root, max(1.0, min_mu), 50000.0)
+    mu = brentq(residual, max(1.0, min_mu), 50000.0)
     rho_cl = rho_bg + t_ser_hop / max(delta_slot, mu)
     rho_open = rho_bg + t_ser_hop / delta_slot
     return mu, f_pkts, h, rho_cl, rho_open
@@ -190,9 +183,6 @@ def solve_dqs(n, b_net, c=16, s_hdr=S_HDR_BASE, p_loss=P_LOSS_BASE,
     return mu_w, mu_s, rho
 
 
-# ==============================================================================
-# 2. PACKET-LEVEL DISCRETE-EVENT SIMULATOR (BERNOULLI & GILBERT-ELLIOTT)
-# ==============================================================================
 def sim_quic_flights(rng, f_pkts, h, p_loss, gilbert_elliott=False, mean_burst=4.0):
     if f_pkts <= 0:
         return 0.0
@@ -296,9 +286,6 @@ def run_des_dqs(rng, n, b_net, c=16, n_views=600, s_hdr=S_HDR_BASE,
     return np.array(lats)
 
 
-# ==============================================================================
-# 3. THEOREM 5 FIXED-POINT-SAFE ADAPTIVE INTERIOR QUANTILE & TRIMMED MEDIAN
-# ==============================================================================
 def stake_weighted_trimmed_median(values, stakes, f_byz):
     order = np.argsort(values)
     v_s = np.asarray(values, dtype=float)[order]
@@ -307,19 +294,13 @@ def stake_weighted_trimmed_median(values, stakes, f_byz):
     if total_s <= 2.0 * f_byz:
         raise ValueError("Telemetry quorum stake(R_e) <= 2f")
     cum = np.cumsum(s_s)
-    cutoff = total_s / 2.0
-    idx = int(np.searchsorted(cum, cutoff, side="right"))
+    idx = int(np.searchsorted(cum, total_s / 2.0, side="right"))
     return float(v_s[min(idx, len(v_s) - 1)])
 
 
 def adaptive_interior_quantile(values, stakes, f_byz, alpha_q=0.25):
-    """
-    Provably convex-hull-safe low quantile for Theorem 5:
-      q_low(R_e) = f + alpha_q * (stake(R_e) - 2*f),  alpha_q in (0, 0.5].
-    Strictly lies inside (f, stake(R_e) - f) whenever stake(R_e) > 2*f.
-    """
     if not (0.0 < alpha_q <= 0.5):
-        raise ValueError("alpha_q must lie in (0, 0.5]")
+        raise ValueError("alpha_q must be in (0, 0.5]")
     order = np.argsort(values)
     v_s = np.asarray(values, dtype=float)[order]
     s_s = np.asarray(stakes, dtype=float)[order]
@@ -329,10 +310,66 @@ def adaptive_interior_quantile(values, stakes, f_byz, alpha_q=0.25):
     q_low = f_byz + alpha_q * (total_s - 2.0 * f_byz)
     cum = np.cumsum(s_s)
     idx = int(np.searchsorted(cum, q_low, side="left"))
-    # Strict interior safety for exact ties at boundary
     if idx < len(cum) - 1 and math.isclose(cum[idx], q_low, rel_tol=0.0, abs_tol=1e-12):
         idx += 1
     return float(v_s[min(idx, len(v_s) - 1)]), float(q_low)
+
+
+def check_tier2b_and_admission():
+    """Verify relay-safe Tier-2b equivocation quarantine and persistent T_adm/B_adj."""
+    b_quar = set()
+    disconnected = set()
+    t_adm = {}
+    b_adj = {}
+    honest_relays = {101, 102, 103}
+    byz_signers = {201, 202, 203}
+    verify_calls_byz = 0
+
+    def handle(cur_v, p_i, mtype, id_i, v_m, digest, sig_ok=True):
+        nonlocal verify_calls_byz
+        if p_i in b_quar or id_i in b_quar:
+            return "blocked_quar"
+        if v_m < cur_v - 1 or v_m > cur_v + 1:
+            return "dropped_window"
+        key = (mtype, id_i, v_m)
+        if key in t_adm and t_adm[key] == digest:
+            return "dropped_dup"
+        if id_i in byz_signers:
+            verify_calls_byz += 1
+        if not sig_ok:
+            b_quar.add(p_i)
+            disconnected.add(p_i)
+            return "quar_invalid_sig"
+        if key in t_adm and t_adm[key] != digest:
+            b_quar.add(id_i)
+            if p_i == id_i:
+                disconnected.add(p_i)
+            return "slashed_equivocation"
+        t_adm[key] = digest
+        if v_m != cur_v:
+            b_adj[key] = (digest, "sig")
+            return "buffered_adj"
+        return "accepted"
+
+    for idx, b_id in enumerate(sorted(byz_signers)):
+        assert handle(10, 101, "vote", b_id, 10, f"H1_{idx}", True) == "accepted"
+        assert handle(10, 102, "vote", b_id, 10, f"H2_{idx}", True) == "slashed_equivocation"
+        assert handle(10, 103, "vote", b_id, 10, f"H3_{idx}", True) == "blocked_quar"
+
+    assert handle(10, 101, "vote", 101, 11, "H_v11", True) == "buffered_adj"
+    cur_v = 11
+    t_adm = {k: h for k, h in t_adm.items() if k[2] >= cur_v - 1}
+    drained = [k for k in list(b_adj) if k[2] == cur_v]
+    for k in drained:
+        b_adj.pop(k)
+
+    return {
+        "byz_signers_quarantined": len(b_quar & byz_signers),
+        "honest_relays_disconnected": len(disconnected & honest_relays),
+        "byz_verify_calls_total": verify_calls_byz,
+        "adj_view_packets_drained": len(drained),
+        "t_adm_persisted_v11": ("vote", 101, 11) in t_adm,
+    }
 
 
 def write_csv(filename, rows):
@@ -341,14 +378,11 @@ def write_csv(filename, rows):
         w = csv.DictWriter(f, fieldnames=rows[0].keys())
         w.writeheader()
         w.writerows(rows)
-    print(f"Wrote {path} ({len(rows)} rows)")
+    print(f"wrote {path} ({len(rows)} rows)")
 
 
-# ==============================================================================
-# 4. EXPORT ALL TABLES, FIGURE COORDINATES, DES & PROTOCOL INVARIANTS
-# ==============================================================================
 def main():
-    # --- Table 4: Closed-loop phase map (stacked uplink tiers + vote ingress delta) ---
+    # Table 4: closed-loop phase map across 250M, 1G, 10G
     t4_rows = []
     for rate_mbps in (250, 1000, 10000):
         b = rate_mbps * 1e6
@@ -374,62 +408,59 @@ def main():
             })
     write_csv("table4_phase_map.csv", t4_rows)
 
-    # --- Table 5: Normalized multi-core scaling with regime-decomposed kappa_eff ---
+    # Table 5: multi-core Amdahl scaling + native Zen 4 / Skylake-SP / Orthus+Pack
+    s_ae_500 = 63283 + 40 * q_n_fn(500) + math.ceil(500 / 8)
+    s_ae_1000 = 63283 + 40 * q_n_fn(1000) + math.ceil(1000 / 8)
     t5_rows = []
     for c in (2, 16, 32, 64):
-        # Orthus 8K Ref. (1T ver vs hypothetical parallel ver)
-        tp_o = amdahl(T_ORTHUS_8K_PRV_1T, 1, c, A_PRV_AERIE)
-        tv_o_par = amdahl(T_ORTHUS_8K_VER_1T, 1, c, A_VER_PCS_32K)
-        mu_o_1t = solve_leader(500, 1e9, int(109.9 * 1024), tp_o, T_ORTHUS_8K_VER_1T)[0]
-        k_o_1t = kappa_eff(mu_o_1t, tp_o + T_ORTHUS_8K_VER_1T)
+        tp_o = amdahl(T_ORTHUS_CORE_PRV, 1, c, A_PRV_AERIE)
+        tv_o_par = amdahl(T_ORTHUS_CORE_VER, 1, c, A_VER_PCS_32K)
+        mu_o_1t = solve_leader(500, 1e9, int(109.9 * 1024), tp_o, T_ORTHUS_CORE_VER)[0]
+        k_o_1t = kappa_eff(mu_o_1t, tp_o + T_ORTHUS_CORE_VER)
         mu_o_par = solve_leader(500, 1e9, int(109.9 * 1024), tp_o, tv_o_par)[0]
         k_o_par = kappa_eff(mu_o_par, tp_o + tv_o_par)
-        # Aerie M4 Base
-        s_ae_500 = 63283 + 40 * q_n_fn(500) + math.ceil(500 / 8)
+
+        tp_op = amdahl(T_ORTHUS_PACK_PRV, 1, c, A_PRV_AERIE)
+        mu_op = solve_leader(500, 1e9, S_ORTHUS_PACK_BYTES, tp_op, T_ORTHUS_PACK_VER)[0]
+
         tp_a = amdahl(130.0, 16, c, A_PRV_AERIE)
         tv_a = amdahl(5.50, 1, c, A_VER_PCS_1K)
         mu_a = solve_leader(500, 1e9, s_ae_500, tp_a, tv_a)[0]
         k_a = kappa_eff(mu_a, tp_a + tv_a)
-        # DQS-S and ML-DSA
+
         _, mu_ds, _ = solve_dqs(500, 1e9, c=c)
         tv_ml500 = amdahl(q_n_fn(500) * T_ML_1, 1, c, A_SIG)
         mu_ml250 = solve_leader(500, 250e6, 2420 * q_n_fn(500) + math.ceil(500 / 8), tv_ml500, tv_ml500)[0]
         tv_ml1000 = amdahl(q_n_fn(1000) * T_ML_1, 1, c, A_SIG)
         mu_ml1000 = solve_leader(1000, 1e9, 2420 * q_n_fn(1000) + math.ceil(1000 / 8), tv_ml1000, tv_ml1000)[0]
+
         t5_rows.append({
             "C": c,
-            "orthus_1tver_prv_ms": round(tp_o, 1), "orthus_1tver_mu_ms": round(mu_o_1t, 1),
-            "orthus_1tver_pto_1s": round(p_timeout(mu_o_1t, 1.0, k_o_1t), 2),
-            "orthus_par_ver_ms": round(tv_o_par, 1), "orthus_par_mu_ms": round(mu_o_par, 1),
+            "orthus_core_prv_ms": round(tp_o, 1), "orthus_core_mu_s": round(mu_o_1t / 1e3, 3),
+            "orthus_core_pto_1s": round(p_timeout(mu_o_1t, 1.0, k_o_1t), 2),
+            "orthus_par_ver_ms": round(tv_o_par, 1), "orthus_par_mu_s": round(mu_o_par / 1e3, 3),
             "orthus_par_pto_05s": round(p_timeout(mu_o_par, 0.5, k_o_par), 2),
             "orthus_par_pto_1s": round(p_timeout(mu_o_par, 1.0, k_o_par), 2),
+            "orthus_pack_prv_ms": round(tp_op, 1), "orthus_pack_mu_s": round(mu_op / 1e3, 3),
             "aerie_m4_prv_ms": round(tp_a, 1), "aerie_m4_ver_ms": round(tv_a, 2),
-            "aerie_m4_mu_ms": round(mu_a, 1), "aerie_m4_kappa_eff": round(k_a, 3),
-            "aerie_m4_pto_05s": round(p_timeout(mu_a, 0.5, k_a), 2),
-            "dqss_mu_ms": round(mu_ds, 1), "dqss_pto_05s": round(p_timeout(mu_ds, 0.5, KAPPA_NET), 2),
-            "ml500_250m_mu_ms": round(mu_ml250, 1), "ml500_250m_pto_1s": round(p_timeout(mu_ml250, 1.0, KAPPA_NET), 2),
-            "ml1000_1g_mu_ms": round(mu_ml1000, 1), "ml1000_1g_pto_1s": round(p_timeout(mu_ml1000, 1.0, KAPPA_NET), 2),
+            "aerie_m4_mu_s": round(mu_a / 1e3, 3), "aerie_m4_pto_05s": round(p_timeout(mu_a, 0.5, k_a), 2),
+            "dqss_mu_s": round(mu_ds / 1e3, 3), "dqss_pto_05s": round(p_timeout(mu_ds, 0.5, KAPPA_NET), 2),
+            "ml500_250m_mu_s": round(mu_ml250 / 1e3, 3), "ml500_250m_pto_1s": round(p_timeout(mu_ml250, 1.0, KAPPA_NET), 2),
+            "ml1000_1g_mu_s": round(mu_ml1000 / 1e3, 3), "ml1000_1g_pto_1s": round(p_timeout(mu_ml1000, 1.0, KAPPA_NET), 2),
         })
-    # Native Xeon 2.00 GHz AVX-512 Aerie rows (batch 512)
+    write_csv("table5_multicore_scaling.csv", t5_rows)
+
+    # Native Zen 4 and Skylake-SP Aerie view latencies
+    mu_z500_1t = solve_leader(500, 1e9, s_ae_500, *T_AERIE_ZEN4_512_1T)[0]
+    mu_z500_2t = solve_leader(500, 1e9, s_ae_500, *T_AERIE_ZEN4_512_2T)[0]
+    mu_z1000_1t = solve_leader(1000, 1e9, s_ae_1000, *T_AERIE_ZEN4_1024_1T)[0]
+    mu_z1000_2t = solve_leader(1000, 1e9, s_ae_1000, *T_AERIE_ZEN4_1024_2T)[0]
     mu_x1 = solve_leader(500, 1e9, 83653 + math.ceil(500 / 8), T_AERIE_XEON_1T_PRV, T_AERIE_XEON_1T_VER)[0]
     k_x1 = kappa_eff(mu_x1, T_AERIE_XEON_1T_PRV + T_AERIE_XEON_1T_VER)
     mu_x2 = solve_leader(500, 1e9, 83653 + math.ceil(500 / 8), T_AERIE_XEON_2T_PRV, T_AERIE_XEON_2T_VER)[0]
     k_x2 = kappa_eff(mu_x2, T_AERIE_XEON_2T_PRV + T_AERIE_XEON_2T_VER)
-    t5_rows.append({
-        "C": "Xeon1T/2T",
-        "orthus_1tver_prv_ms": "", "orthus_1tver_mu_ms": "", "orthus_1tver_pto_1s": "",
-        "orthus_par_ver_ms": "", "orthus_par_mu_ms": "", "orthus_par_pto_05s": "", "orthus_par_pto_1s": "",
-        "aerie_m4_prv_ms": f"{T_AERIE_XEON_1T_PRV}/{T_AERIE_XEON_2T_PRV}",
-        "aerie_m4_ver_ms": f"{T_AERIE_XEON_1T_VER}/{T_AERIE_XEON_2T_VER}",
-        "aerie_m4_mu_ms": f"{mu_x1:.1f}/{mu_x2:.1f}",
-        "aerie_m4_kappa_eff": f"{k_x1:.3f}/{k_x2:.3f}",
-        "aerie_m4_pto_05s": f"1.25s: {p_timeout(mu_x1, 1.25, k_x1):.2f}%/{p_timeout(mu_x2, 1.25, k_x2):.2f}%",
-        "dqss_mu_ms": "", "dqss_pto_05s": "", "ml500_250m_mu_ms": "", "ml500_250m_pto_1s": "",
-        "ml1000_1g_mu_ms": "", "ml1000_1g_pto_1s": "",
-    })
-    write_csv("table5_multicore_scaling.csv", t5_rows)
 
-    # --- Table 6: AWCV CPU bounds & Exact Lane 2 bridge lag ---
+    # Table 6: AWCV CPU bounds + Lane 2 bridge lag bounds
     t6_rows = []
     for n in (100, 500, 1000):
         m_adv = D * q_n_fn(n)
@@ -438,18 +469,20 @@ def main():
             "panel": "A_AWCV", "label": f"N={n}", "M_adv": m_adv,
             "unfilt_fal_ms": round(m_adv * T_FAL_1, 2), "unfilt_ml_ms": round(m_adv * T_ML_1, 2),
             "tier1_fal_ms": round(m_adv * T_FILT_FAL, 3), "tier1_ml_ms": round(m_adv * T_FILT_ML, 3),
-            "tier2_mesh_fal_ms": round(D * T_FAL_1, 3), "tier2_mesh_ml_ms": round(D * T_ML_1, 3),
-            "tier2_epoch_eqwt_fal_ms": round(f_cnt * T_FAL_1, 2),
-            "tier2_epoch_eqwt_ml_ms": round(f_cnt * T_ML_1, 2),
+            "tier2_mesh_fal_ms": round(D * T_FAL_1, 2), "tier2_mesh_ml_ms": round(D * T_ML_1, 2),
+            "tier2_2fN_epoch_fal_ms": round(2 * f_cnt * T_FAL_1, 2),
+            "tier2_2fN_epoch_ml_ms": round(2 * f_cnt * T_ML_1, 2),
             "t_prover_ms": "", "delta_eff_ms": "", "stride_m": "",
             "single_kmax": "", "single_lag_s": "", "pipe_kmax": "", "pipe_lag_s": "",
         })
     bridge_cfgs = [
         ("Aerie-16T_M4_paced", 130.0, 500.0),
+        ("Aerie-2T_Zen4_512_paced", T_AERIE_ZEN4_512_2T[0], 500.0),
         ("Aerie-2T_M4_paced", amdahl(130.0, 16, 2, A_PRV_AERIE), 500.0),
         ("Aerie-2T_M4_unpaced", amdahl(130.0, 16, 2, A_PRV_AERIE), 236.7),
         ("Aerie-Xeon1T_512_paced", T_AERIE_XEON_1T_PRV, 500.0),
-        ("Orthus-1T_8K_paced", T_ORTHUS_8K_PRV_1T, 500.0),
+        ("Orthus-1T_Core_8K_paced", T_ORTHUS_CORE_PRV, 500.0),
+        ("Orthus+Pack_Native_8K_paced", T_ORTHUS_PACK_PRV, 500.0),
         ("leanVM-M2_250_paced", 976.0, 500.0),
     ]
     for lbl, tp, d_eff in bridge_cfgs:
@@ -462,23 +495,22 @@ def main():
             "panel": "B_BRIDGE_LAG", "label": lbl, "M_adv": "",
             "unfilt_fal_ms": "", "unfilt_ml_ms": "", "tier1_fal_ms": "", "tier1_ml_ms": "",
             "tier2_mesh_fal_ms": "", "tier2_mesh_ml_ms": "",
-            "tier2_epoch_eqwt_fal_ms": "", "tier2_epoch_eqwt_ml_ms": "",
+            "tier2_2fN_epoch_fal_ms": "", "tier2_2fN_epoch_ml_ms": "",
             "t_prover_ms": round(tp, 1), "delta_eff_ms": d_eff, "stride_m": m_t,
             "single_kmax": k_single, "single_lag_s": round(t_single, 2),
             "pipe_kmax": k_pipe, "pipe_lag_s": round(t_pipe, 2),
         })
     write_csv("table6_ops_and_bridge.csv", t6_rows)
 
-    # --- Table 7: Header, Loss, kappa_net, and rho_bg sensitivity ---
+    # Table 7: header, loss, kappa_net, and rho_bg sensitivity
     t7_rows = []
     q500 = q_n_fn(500)
     tv_ml500 = amdahl(q500 * T_ML_1, 1, 16, A_SIG)
     s_ml500 = 2420 * q500 + math.ceil(500 / 8)
-    s_ae500 = 63283 + 40 * q500 + math.ceil(500 / 8)
     for shdr_k, pl in ((0, 0.0005), (8, 0.0005), (8, 0.005), (64, 0.005)):
         shdr = shdr_k * 1024
         mu_ml = solve_leader(500, 1e9, s_ml500, tv_ml500, tv_ml500, s_hdr=shdr, p_loss=pl)[0]
-        mu_ae = solve_leader(500, 1e9, s_ae500, 130.0, 4.60, s_hdr=shdr, p_loss=pl)[0]
+        mu_ae = solve_leader(500, 1e9, s_ae_500, 130.0, 4.60, s_hdr=shdr, p_loss=pl)[0]
         dw, ds, _ = solve_dqs(500, 1e9, c=16, s_hdr=shdr, p_loss=pl)
         t7_rows.append({
             "sweep": f"hdr={shdr_k}KiB_loss={pl*100:.2f}%",
@@ -487,7 +519,7 @@ def main():
             "DQS_W_S_1G": f"{dw:.1f} / {ds:.1f} ms",
         })
     for k_n in (0.15, 0.22, 0.30):
-        mu_ae = solve_leader(500, 1e9, s_ae500, 130.0, 4.60)[0]
+        mu_ae = solve_leader(500, 1e9, s_ae_500, 130.0, 4.60)[0]
         k_ae = kappa_eff(mu_ae, 134.6, k_net=k_n)
         _, ds, _ = solve_dqs(500, 1e9, c=16)
         ml1 = solve_leader(500, 1e9, s_ml500, tv_ml500, tv_ml500)[0]
@@ -499,7 +531,7 @@ def main():
             "DQS_W_S_1G": f"{p_timeout(ds, 0.5, k_n):.2f}%",
         })
     for rbg in (0.10, 0.25, 0.40):
-        mu_ae = solve_leader(500, 1e9, s_ae500, 130.0, 4.60, rho_bg=rbg)[0]
+        mu_ae = solve_leader(500, 1e9, s_ae_500, 130.0, 4.60, rho_bg=rbg)[0]
         _, ds, _ = solve_dqs(500, 1e9, c=16, rho_bg=rbg)
         ml1 = solve_leader(500, 1e9, s_ml500, tv_ml500, tv_ml500, rho_bg=rbg)[0]
         ml250 = solve_leader(500, 250e6, s_ml500, tv_ml500, tv_ml500, rho_bg=rbg)[0]
@@ -511,44 +543,45 @@ def main():
         })
     write_csv("table7_ablations.csv", t7_rows)
 
-    # --- Table 9: Exact wire-envelope residuals ---
+    # Table 9: wire-envelope residuals
     t9_rows = []
     for nrec, mode, env_b, salts_b, piop_b, pcs_b in AERIE_MEASURED_BYTES:
-        upper = 63283 + 40 * (nrec if mode == "per-record" else 0)
-        if mode == "common-salt":
-            upper = 63283
-        resid_kib = (env_b - upper) / 1024.0
+        upper = 63283 if mode == "common-salt" else (63283 + 40 * nrec)
         t9_rows.append({
             "batch": nrec, "salt_mode": mode, "envelope_bytes": env_b,
             "salts_bytes": salts_b, "header_piop_bytes": piop_b, "pcs_bytes": pcs_b,
             "sum_check_diff": (salts_b + piop_b + pcs_b) - env_b,
-            "upper_bound_bytes": upper, "residual_kib": round(resid_kib, 2),
+            "upper_bound_bytes": upper, "residual_kib": round((env_b - upper) / 1024.0, 2),
         })
     write_csv("table9_aerie_residuals.csv", t9_rows)
 
-    # --- Fig. 3 exact timeout curves ---
+    # Fig. 3 timeout curves
     grid = [0.30, 0.40, 0.50, 0.75, 1.00, 1.25, 1.50, 2.00, 2.50, 3.00]
+    mu_ae16 = solve_leader(500, 1e9, s_ae_500, 130.0, 4.60)[0]
+    tp_ae2 = amdahl(130.0, 16, 2, A_PRV_AERIE)
+    tv_ae2 = amdahl(5.5, 1, 2, A_VER_PCS_1K)
+    mu_ae2 = solve_leader(500, 1e9, s_ae_500, tp_ae2, tv_ae2)[0]
     curves = {
         "BLS_N100_1G": (solve_leader(100, 1e9, 96 + math.ceil(100 / 8), T_BLS_AGG_67, T_BLS_VER_1)[0], KAPPA_NET),
         "DQSW_N100_1G": (solve_dqs(100, 1e9, c=16)[0], KAPPA_NET),
-        "Aerie16_M4_N500_1G": (solve_leader(500, 1e9, s_ae500, 130.0, 4.60)[0], kappa_eff(solve_leader(500, 1e9, s_ae500, 130.0, 4.60)[0], 134.6)),
+        "Aerie16_M4_N500_1G": (mu_ae16, kappa_eff(mu_ae16, 134.6)),
         "DQSS_N500_1G": (solve_dqs(500, 1e9, c=16)[1], KAPPA_NET),
-        "Aerie2T_M4_N500_1G": (solve_leader(500, 1e9, s_ae500, amdahl(130.0, 16, 2, A_PRV_AERIE), amdahl(5.5, 1, 2, A_VER_PCS_1K))[0],
-                               kappa_eff(solve_leader(500, 1e9, s_ae500, amdahl(130.0, 16, 2, A_PRV_AERIE), amdahl(5.5, 1, 2, A_VER_PCS_1K))[0],
-                                         amdahl(130.0, 16, 2, A_PRV_AERIE) + amdahl(5.5, 1, 2, A_VER_PCS_1K))),
-        "ML_N1000_1G": (solve_leader(1000, 1e9, 2420 * q_n_fn(1000) + math.ceil(1000 / 8), amdahl(q_n_fn(1000) * T_ML_1, 1, 16, A_SIG), amdahl(q_n_fn(1000) * T_ML_1, 1, 16, A_SIG))[0], KAPPA_NET),
+        "Aerie2T_M4_N500_1G": (mu_ae2, kappa_eff(mu_ae2, tp_ae2 + tv_ae2)),
+        "ML_N1000_1G": (solve_leader(1000, 1e9, 2420 * q_n_fn(1000) + math.ceil(1000 / 8),
+                                     amdahl(q_n_fn(1000) * T_ML_1, 1, 16, A_SIG),
+                                     amdahl(q_n_fn(1000) * T_ML_1, 1, 16, A_SIG))[0], KAPPA_NET),
         "ML_N500_250M": (solve_leader(500, 250e6, s_ml500, tv_ml500, tv_ml500)[0], KAPPA_NET),
         "Aerie_Xeon1T_N500_1G": (mu_x1, k_x1),
     }
     f3_rows = []
     for dt in grid:
-        r = {"delta_to_s": dt}
+        row = {"delta_to_s": dt}
         for name, (mu_v, ke) in curves.items():
-            r[name] = round(p_timeout(mu_v, dt, ke), 2)
-        f3_rows.append(r)
+            row[name] = round(p_timeout(mu_v, dt, ke), 2)
+        f3_rows.append(row)
     write_csv("fig3_timeout_curves.csv", f3_rows)
 
-    # --- Table 8: DES consistency verification (11 nominal + stress + GE L_b=4) ---
+    # Table 8: DES consistency check (keep RNG call order fixed for seed=20261221)
     rng = np.random.default_rng(20261221)
     des_rows = []
     leader_cfgs = [
@@ -557,8 +590,8 @@ def main():
         ("ML-DSA-44", 250, 250e6, 2420 * 167 + math.ceil(250 / 8), amdahl(167 * T_ML_1, 1, 16, A_SIG), amdahl(167 * T_ML_1, 1, 16, A_SIG)),
         ("ML-DSA-44", 500, 250e6, 2420 * 334 + math.ceil(500 / 8), amdahl(334 * T_ML_1, 1, 16, A_SIG), amdahl(334 * T_ML_1, 1, 16, A_SIG)),
         ("ML-DSA-44", 500, 1e9, 2420 * 334 + math.ceil(500 / 8), amdahl(334 * T_ML_1, 1, 16, A_SIG), amdahl(334 * T_ML_1, 1, 16, A_SIG)),
-        ("Aerie-16T", 500, 1e9, s_ae500, 130.0, 4.60),
-        ("Aerie-16T", 500, 250e6, s_ae500, 130.0, 4.60),
+        ("Aerie-16T", 500, 1e9, s_ae_500, 130.0, 4.60),
+        ("Aerie-16T", 500, 250e6, s_ae_500, 130.0, 4.60),
         ("Aerie-Xeon1T_batch512", 500, 1e9, 83653 + math.ceil(500 / 8), T_AERIE_XEON_1T_PRV, T_AERIE_XEON_1T_VER),
     ]
     apes = []
@@ -592,8 +625,7 @@ def main():
             "p99_ms": round(float(np.percentile(arr, 99)), 1),
             "ape_pct": round(ape, 2),
         })
-    # Stress loss (0.50% Bernoulli & Gilbert-Elliott L_b=4)
-    for name, sqc, tc, tv in (("ML-DSA-44", s_ml500, tv_ml500, tv_ml500), ("Aerie-16T", s_ae500, 130.0, 4.60)):
+    for name, sqc, tc, tv in (("ML-DSA-44", s_ml500, tv_ml500, tv_ml500), ("Aerie-16T", s_ae_500, 130.0, 4.60)):
         ana = solve_leader(500, 1e9, sqc, tc, tv, p_loss=0.005)[0]
         arr_b = run_des_leader(rng, 500, 1e9, sqc, tc, tv, n_views=600, p_loss=0.005, gilbert_elliott=False)
         arr_ge = run_des_leader(rng, 500, 1e9, sqc, tc, tv, n_views=600, p_loss=0.005, gilbert_elliott=True)
@@ -620,59 +652,55 @@ def main():
     })
     write_csv("table8_des_validation.csv", des_rows)
 
-    # --- Protocol Invariant Checks (Theorem 5 counterexamples, NewView incast, AWCV, blackout) ---
-    # 1. Exact SCIE-review counterexample: f=0.30, c=0.04 (3f+2c=0.98<1), S=0.61 (0.31 honest, 0.30 Byz)
-    c_high_val, q_high = adaptive_interior_quantile([2, 64], [0.31, 0.30], f_byz=0.30, alpha_q=0.25)
-    c_low_val, q_low = adaptive_interior_quantile([1, 32], [0.30, 0.31], f_byz=0.30, alpha_q=0.25)
-    med_high = stake_weighted_trimmed_median([2, 64], [0.31, 0.30], f_byz=0.30)
-    med_low = stake_weighted_trimmed_median([1, 32], [0.30, 0.31], f_byz=0.30)
-
-    # 2. Heterogeneous fleet check (60% 32-core, 40% 2-core, f=0.20)
+    # Protocol invariant checks
+    c_high, q_high = adaptive_interior_quantile([2, 64], [0.31, 0.30], f_byz=0.30, alpha_q=0.25)
+    c_low, q_low = adaptive_interior_quantile([1, 32], [0.30, 0.31], f_byz=0.30, alpha_q=0.25)
     het_val, het_q = adaptive_interior_quantile([2, 32], [0.40, 0.60], f_byz=0.20, alpha_q=0.25)
-
-    # 3. DQS NewView incast reduction (digest-only 64 B vs full 667*704 B approval set at N=1000)
-    full_newview_mib = (1000 * q_n_fn(1000) * 704) / (1024.0**2)
-    digest_newview_kib = (1000 * 64) / 1024.0
-
-    # 4. Theorem 4(b) PoS epoch cap under uniform s_min=1/N vs skewed s_min=1/(10N)
-    s_min_skew = 1.0 / (10 * 1000)
-    epoch_cap_skew_ms = math.floor(0.30 / s_min_skew) * T_FAL_1
+    full_nv_mib = (1000 * q_n_fn(1000) * 704) / (1024.0**2)
+    dig_nv_kib = (1000 * 64) / 1024.0
+    t2b = check_tier2b_and_admission()
 
     invariants = {
         "des_11_regime_mape_pct": round(float(np.mean(apes)), 3),
         "des_11_regime_max_ape_pct": round(float(np.max(apes)), 3),
-        "theorem5_counterexample_poisoned_high": {
-            "f": 0.30, "c": 0.04, "stake_R_e": 0.61, "q_low": round(q_high, 4),
-            "returned_cores": c_high_val, "honest_hull": [2, 2], "inside_hull": c_high_val == 2,
-            "trimmed_median": med_high,
+        "zen4_view_latency_1g_ms": {
+            "N500_1T": round(mu_z500_1t, 1), "N500_2T": round(mu_z500_2t, 1),
+            "N1000_1T": round(mu_z1000_1t, 1), "N1000_2T": round(mu_z1000_2t, 1),
         },
-        "theorem5_counterexample_poisoned_low": {
+        "skylake_view_latency_1g_ms": {
+            "N500_1T": round(mu_x1, 1), "N500_2T": round(mu_x2, 1),
+            "N500_1T_Pto_125s": round(p_timeout(mu_x1, 1.25, k_x1), 2),
+            "N500_2T_Pto_125s": round(p_timeout(mu_x2, 1.25, k_x2), 2),
+        },
+        "interior_quantile_edge_high": {
+            "f": 0.30, "c": 0.04, "stake_R_e": 0.61, "q_low": round(q_high, 4),
+            "returned_cores": c_high, "inside_hull": c_high == 2,
+            "trimmed_median": stake_weighted_trimmed_median([2, 64], [0.31, 0.30], 0.30),
+        },
+        "interior_quantile_edge_low": {
             "f": 0.30, "c": 0.04, "stake_R_e": 0.61, "q_low": round(q_low, 4),
-            "returned_cores": c_low_val, "honest_hull": [32, 32], "inside_hull": c_low_val == 32,
-            "trimmed_median": med_low,
+            "returned_cores": c_low, "inside_hull": c_low == 32,
+            "trimmed_median": stake_weighted_trimmed_median([1, 32], [0.30, 0.31], 0.30),
         },
         "heterogeneous_fleet_guard": {
-            "distribution": "40% 2-core, 60% 32-core, f=0.20, S=1.0",
-            "q_low": round(het_q, 4), "returned_cores": het_val,
-            "inline_aerie_blocked": het_val < 16,
+            "q_low": round(het_q, 4), "returned_cores": het_val, "inline_aerie_blocked": het_val < 16,
         },
+        "tier2b_and_admission": t2b,
         "newview_incast_N1000": {
-            "full_approval_set_MiB": round(full_newview_mib, 2),
-            "digest_only_64B_KiB": round(digest_newview_kib, 2),
-            "reduction_factor": round((full_newview_mib * 1024.0) / digest_newview_kib, 1),
-        },
-        "awcv_tier2_epoch_cap_N1000": {
-            "equal_weight_fal_ms": round(math.floor(0.333 * 1000) * T_FAL_1, 2),
-            "equal_weight_ml_ms": round(math.floor(0.333 * 1000) * T_ML_1, 2),
-            "skewed_smin_1_over_10N_f030_fal_ms": round(epoch_cap_skew_ms, 2),
+            "full_approval_set_MiB": round(full_nv_mib, 2),
+            "digest_only_64B_KiB": round(dig_nv_kib, 2),
+            "reduction_factor": round((full_nv_mib * 1024.0) / dig_nv_kib, 1),
         },
     }
-    with open(os.path.join(OUT_DIR, "protocol_invariants.json"), "w") as f:
+    inv_path = os.path.join(OUT_DIR, "protocol_invariants.json")
+    with open(inv_path, "w") as f:
         json.dump(invariants, f, indent=2)
-    print(f"Wrote {OUT_DIR}/protocol_invariants.json")
-    print(f"SUMMARY | 11-regime DES MAPE={np.mean(apes):.2f}% (max {np.max(apes):.2f}%) | "
-          f"Thm5 high={c_high_val} (pass={c_high_val==2}) low={c_low_val} (pass={c_low_val==32}) | "
-          f"NewView={full_newview_mib:.1f} MiB -> {digest_newview_kib:.1f} KiB")
+    print(f"wrote {inv_path}")
+    print(
+        f"MAPE={np.mean(apes):.2f}% | Zen4 N1000={mu_z1000_1t:.1f}/{mu_z1000_2t:.1f} ms | "
+        f"Tier2b relays_disconnected={t2b['honest_relays_disconnected']} | "
+        f"adj_drained={t2b['adj_view_packets_drained']}"
+    )
 
 
 if __name__ == "__main__":
